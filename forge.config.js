@@ -8,19 +8,9 @@ const binaryName = os.platform() === 'win32' ? 'ios.exe' : 'ios'
 module.exports = {
     packagerConfig: {
         asar: true,
-        icon: path.join(__dirname, 'icon'),
         extraResource: [
             path.join(__dirname, 'bin', binaryName),
         ],
-        osxSign: {
-            identity: process.env.APPLE_SIGN_ID,
-            keychain: process.env.KEYCHAIN_PATH,
-            optionsForFile: () => ({
-                entitlements: path.join(__dirname, 'entitlements.plist'),
-                entitlementsInherit: path.join(__dirname, 'entitlements.child.plist'),
-            }),
-        },
-        // Shared release tooling notarizes and retries ticket stapling.
     },
     rebuildConfig: {},
     makers: [
@@ -30,7 +20,7 @@ module.exports = {
         },
         {
             name: '@electron-forge/maker-zip',
-            platforms: ['darwin'],
+            platforms: ['win32'],
         },
         {
             name: '@electron-forge/maker-pkg',

@@ -74,7 +74,7 @@ class IDeviceClient {
           `sudo -n /usr/bin/pkill -9 -f "${escapedPath} (tunnel start|setlocation)"`,
           { stdio: 'ignore' },
         )
-      } else {
+      } else if (process.platform !== 'win32') {
         execSync(
           "ps aux | grep -E 'ios (tunnel|setlocation)' | grep -v grep | awk '{print $2}' | xargs kill -9 2>/dev/null",
           { stdio: 'ignore' },
@@ -354,7 +354,8 @@ class IDeviceClient {
       return this._tunnelPromise
     }
 
-    return this._startTunnelDirect()
+    this._tunnelPromise = this._startTunnelDirect().finally(() => { this._tunnelPromise = null })
+    return this._tunnelPromise
   }
 
   _startTunnelMacOS() {
@@ -489,7 +490,7 @@ class IDeviceClient {
           `sudo -n /usr/bin/pkill -9 -f "${escapedPath} ${commandName}"`,
           { stdio: 'ignore' },
         )
-      } else {
+      } else if (process.platform !== 'win32') {
         execSync(
           `ps aux | grep -E "ios ${commandName}" | grep -v grep | awk '{print $2}' | xargs kill -9 2>/dev/null`,
           { stdio: 'ignore' },
@@ -592,6 +593,7 @@ class IDeviceClient {
 
   cleanup() {
     this._stopLocationProcess()
+    if (this.tunnelProcess) this.tunnelProcess.kill()
   }
 }
 

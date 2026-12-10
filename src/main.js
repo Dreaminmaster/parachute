@@ -15,7 +15,7 @@ if (require('electron-squirrel-startup')) {
     app.quit()
 }
 
-if (app.isPackaged && !migrationBridge) {
+if (app.isPackaged && !migrationBridge && process.platform !== 'win32') {
     updateElectronApp({
         updateSource: {
             type: UpdateSourceType.ElectronPublicUpdateService,

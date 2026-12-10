@@ -9,7 +9,6 @@
   },
   "main": ".webpack/main",
   "scripts": {
-    "postinstall": "bash scripts/download-go-ios.sh",
     "start": "electron-forge start",
     "package": "electron-forge package",
     "make": "electron-forge make",
