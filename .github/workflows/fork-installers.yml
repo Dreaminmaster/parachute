@@ -1,0 +1,241 @@
+name: Fork installers and upstream mirror
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/fork-installers.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-installers
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Download and verify unmodified upstream assets
+        run: |
+          set -euo pipefail
+          mkdir mirror
+          cd mirror
+          gh release download v1.0.1 --repo Harrilee/parachute --pattern '*.pkg' --pattern '*.zip' --pattern SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          test "$(find . -maxdepth 1 -type f | wc -l)" -eq 5
+      - uses: actions/upload-artifact@v4
+        with:
+          name: original-signed-macos-v1.0.1
+          path: mirror/
+      - name: Create draft mirror without modifying original binaries
+        run: |
+          set -euo pipefail
+          TAG=upstream-v1.0.1
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already exists; not replacing assets."
+            exit 0
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target fd94b7bd39f890d382487fe56237a85a756aa190 --draft --title "Parachute v1.0.1 — original signed upstream mirror" --notes "Unmodified original binaries from Harrilee/parachute v1.0.1 (MIT). Original signing and notarization retained. See https://github.com/Harrilee/parachute/releases/tag/v1.0.1 and https://github.com/Harrilee/parachute/blob/v1.0.1/LICENSE." mirror/*
+
+  mac:
+    name: macOS ${{ matrix.asset }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: arm64, asset: arm64, runner: macos-26}
+          - {arch: x86_64, asset: x64, runner: macos-26-intel}
+    env:
+      ARCH: ${{ matrix.arch }}
+      ASSET: ${{ matrix.asset }}
+      FORK_BUNDLE_ID: com.dreaminmaster.parachute
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '26.2'
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.4'
+          cache: false
+      - name: Build native helper and test
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$ARCH"
+          bash scripts/release/build-go-ios.sh "$ARCH" "$RUNNER_TEMP/ios-native"
+          python3 Tests/ReleaseTests/ReleaseToolsTests.py
+          bash scripts/test.sh
+      - name: Build local app with independent identity
+        run: |
+          set -euo pipefail
+          /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $FORK_BUNDLE_ID" Resources/Info.plist
+          NATIVE_ARCH="$ARCH" NATIVE_GO_IOS_BINARY="$RUNNER_TEMP/ios-native" bash scripts/build.sh "$RUNNER_TEMP/Parachute.app"
+          APP="$RUNNER_TEMP/Parachute.app"
+          codesign --verify --deep --strict "$APP"
+          lipo "$APP/Contents/MacOS/Parachute" -verify_arch "$ARCH"
+          lipo "$APP/Contents/Resources/ios" -verify_arch "$ARCH"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :ParachuteUpdatesEnabled' "$APP/Contents/Info.plist")" = false
+      - name: Create and verify ZIP and PKG
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/Parachute.app"
+          VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")"
+          STEM="Parachute-fork-$ASSET-$VERSION"
+          OUT="$RUNNER_TEMP/installers"
+          mkdir -p "$OUT"
+          ditto -c -k --sequesterRsrc --keepParent "$APP" "$OUT/$STEM.zip"
+          bash scripts/release/package.sh component "$APP" "$RUNNER_TEMP/component.pkg" "$FORK_BUNDLE_ID" "$VERSION"
+          python3 -c 'import os, plistlib; plistlib.dump({"os":["14.0"],"arch":[os.environ["ARCH"]],"home":False},open(os.environ["RUNNER_TEMP"]+"/requirements.plist","wb"))'
+          productbuild --package "$RUNNER_TEMP/component.pkg" --product "$RUNNER_TEMP/requirements.plist" --identifier "$FORK_BUNDLE_ID.installer" --version "$VERSION" "$OUT/$STEM.pkg"
+          ditto -x -k "$OUT/$STEM.zip" "$RUNNER_TEMP/zip-check"
+          codesign --verify --deep --strict "$RUNNER_TEMP/zip-check/Parachute.app"
+          sudo installer -pkg "$OUT/$STEM.pkg" -target /
+          codesign --verify --deep --strict /Applications/Parachute.app
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' /Applications/Parachute.app/Contents/Info.plist)" = "$FORK_BUNDLE_ID"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fork-macos-${{ matrix.asset }}
+          path: ${{ runner.temp }}/installers/
+          if-no-files-found: error
+
+  mac-release:
+    needs: mac
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: fork-macos-*
+          merge-multiple: true
+          path: dist
+      - name: Verify and create fork release draft
+        run: |
+          set -euo pipefail
+          cd dist
+          test "$(find . -maxdepth 1 -type f | wc -l)" -eq 4
+          sha256sum *.pkg *.zip > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          TAG=fork-v1.0.1
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then exit 0; fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --title "Parachute fork v1.0.1 — macOS" --notes "Independent fork build. Ad-hoc signed app, unsigned installer; not Apple notarized. Upstream automatic updates disabled. CI verifies package installation, not physical iOS hardware." *.pkg *.zip SHA256SUMS.txt
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ec4c15e8e828c1cb116fa487fa67561147f9afdc
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.4'
+          cache: false
+      - name: Build pinned Windows helper
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch v1.0.204 https://github.com/Harrilee/go-ios.git "$env:RUNNER_TEMP/go-ios"
+          if ($LASTEXITCODE -ne 0) { throw 'Clone failed' }
+          Push-Location "$env:RUNNER_TEMP/go-ios"
+          if ((git rev-parse HEAD).Trim() -ne '80ed9e1cb2c9dfd8af38efff54e0feaad6fe742b') { throw 'Helper source changed' }
+          go work use .
+          if ($LASTEXITCODE -ne 0) { throw 'Go workspace failed' }
+          $env:GOOS='windows'; $env:GOARCH='amd64'; $env:CGO_ENABLED='0'
+          New-Item -ItemType Directory -Force "$env:GITHUB_WORKSPACE/bin" | Out-Null
+          go build -trimpath -ldflags="-s -w" -o "$env:GITHUB_WORKSPACE/bin/ios.exe" ./main.go
+          if ($LASTEXITCODE -ne 0) { throw 'Helper build failed' }
+          Pop-Location
+          & .\bin\ios.exe version
+          if ($LASTEXITCODE -ne 0) { throw 'Helper smoke test failed' }
+      - name: Build and package Windows x64
+        shell: pwsh
+        run: |
+          npm ci --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { throw 'npm ci failed' }
+          npm test
+          if ($LASTEXITCODE -ne 0) { throw 'Tests failed' }
+          npm run package -- --platform=win32 --arch=x64
+          if ($LASTEXITCODE -ne 0) { throw 'Packaging failed' }
+          $app = 'out/Parachute-win32-x64'
+          if (!(Test-Path "$app/Parachute.exe") -or !(Test-Path "$app/resources/ios.exe")) { throw 'Missing binaries' }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Compress-Archive -Path "$app/*" -DestinationPath dist/Parachute-windows-x64-0.3.9-preview.zip
+      - name: Build Windows installer
+        shell: pwsh
+        run: |
+          choco install nsis -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw 'NSIS installation failed' }
+          @'
+          Unicode true
+          !include "MUI2.nsh"
+          Name "Parachute Windows Preview"
+          OutFile "dist\Parachute-windows-x64-0.3.9-preview-Setup.exe"
+          InstallDir "$LOCALAPPDATA\Programs\ParachutePreview"
+          RequestExecutionLevel user
+          SetCompress off
+          !insertmacro MUI_PAGE_WELCOME
+          !insertmacro MUI_PAGE_INSTFILES
+          !insertmacro MUI_PAGE_FINISH
+          !insertmacro MUI_UNPAGE_CONFIRM
+          !insertmacro MUI_UNPAGE_INSTFILES
+          !insertmacro MUI_LANGUAGE "English"
+          Section "Install"
+            SetOutPath "$INSTDIR"
+            File /r "out\Parachute-win32-x64\*"
+            WriteUninstaller "$INSTDIR\Uninstall.exe"
+            CreateDirectory "$SMPROGRAMS\Parachute Preview"
+            CreateShortCut "$SMPROGRAMS\Parachute Preview\Parachute.lnk" "$INSTDIR\Parachute.exe"
+            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ParachutePreview" "DisplayName" "Parachute Windows Preview"
+            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ParachutePreview" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ParachutePreview" "DisplayVersion" "0.3.9-preview"
+          SectionEnd
+          Section "Uninstall"
+            Delete "$SMPROGRAMS\Parachute Preview\Parachute.lnk"
+            RMDir "$SMPROGRAMS\Parachute Preview"
+            DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ParachutePreview"
+            RMDir /r "$INSTDIR"
+          SectionEnd
+          '@ | Set-Content -Encoding utf8 windows-installer.nsi
+          $nsis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          & $nsis /V2 windows-installer.nsi
+          if ($LASTEXITCODE -ne 0) { throw 'Installer build failed' }
+          $setup = Get-Item dist/*-Setup.exe
+          if ($setup.Length -lt 100000000) { throw 'Unexpected installer size' }
+          Push-Location dist
+          Get-ChildItem -File -Include *.zip,*.exe -Path .\* | ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)" } | Set-Content -Encoding ascii SHA256SUMS.txt
+          if ((Get-Content SHA256SUMS.txt).Count -ne 2) { throw 'Missing checksums' }
+          Pop-Location
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fork-windows-x64-preview
+          path: dist/
+          if-no-files-found: error
+      - name: Create Windows preview draft
+        shell: pwsh
+        run: |
+          $tag='windows-v0.3.9-preview'
+          gh release view $tag --repo $env:GITHUB_REPOSITORY
+          if ($LASTEXITCODE -eq 0) { exit 0 }
+          $assets = @(Get-ChildItem dist -File | ForEach-Object FullName)
+          gh release create $tag --repo $env:GITHUB_REPOSITORY --target ec4c15e8e828c1cb116fa487fa67561147f9afdc --draft --prerelease --title "Parachute Windows x64 experimental preview" --notes "Unofficial unsigned Windows port based on upstream Electron 0.3.9. Real iPhone connection is not verified. Apple device drivers and administrator access may be required." @assets
+          if ($LASTEXITCODE -ne 0) { throw 'Release creation failed' }
